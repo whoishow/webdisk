@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice">
+  <rect width="1600" height="1000" fill="#9ccbf0"/>
+  <ellipse cx="800" cy="616" rx="940" ry="160" fill="#cbe5f8"/>
+  <circle cx="1100" cy="192" r="92" fill="#ffde8a"/>
+
+  <path d="M0 640C260 600 420 660 640 645c260-19 440-65 660-35 140 20 240 45 300 40v350H0Z" fill="#e9cfa7"/>
+  <path d="M0 730c180-40 330-30 520-5 240 33 460-25 680-5 180 16 300 40 400 30v250H0Z" fill="#ddb884"/>
+  <path d="M0 848c240-50 420-20 660 10s460-10 700 5c110 7 190 17 240 13v124H0Z" fill="#cba06a"/>
+
+  <g fill="#3b7d5e">
+    <rect x="238" y="520" width="38" height="240" rx="19"/>
+    <rect x="196" y="596" width="30" height="86" rx="15"/>
+    <rect x="196" y="652" width="60" height="30" rx="15"/>
+    <rect x="288" y="556" width="30" height="96" rx="15"/>
+    <rect x="258" y="622" width="60" height="30" rx="15"/>
+  </g>
+  <g fill="#2f6b4d">
+    <rect x="1372" y="628" width="28" height="170" rx="14"/>
+    <rect x="1342" y="686" width="22" height="62" rx="11"/>
+    <rect x="1342" y="726" width="44" height="22" rx="11"/>
+    <rect x="1408" y="656" width="22" height="66" rx="11"/>
+    <rect x="1390" y="700" width="40" height="22" rx="11"/>
+  </g>
+
+  <g fill="#b98f5e">
+    <ellipse cx="700" cy="900" rx="34" ry="12"/>
+    <ellipse cx="1180" cy="930" rx="44" ry="14"/>
+    <ellipse cx="330" cy="936" rx="26" ry="9"/>
+  </g>
+</svg>

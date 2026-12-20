@@ -1,0 +1,5 @@
+# 分享链接使用的域名，取第一个有效值
+# 生效后生成的链接形如 https://disk.example.com/s/xxxxxxxxxxxx
+# 留空或删除本文件时，分享链接退回使用访问地址
+
+disk.howserver.top
