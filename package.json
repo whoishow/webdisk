@@ -1,15 +1,16 @@
 {
   "name": "howdisk",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "private": true,
   "description": "基于 Node.js 的文件网盘：多用户、分片上传、在线预览、头像、外链分享，零第三方依赖",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node --test test/lib.test.js test/api.test.js"
   },
   "engines": {
-    "node": ">=16"
+    "node": ">=18"
   },
   "keywords": ["netdisk", "file-server", "nodejs", "zero-dependency", "self-hosted"],
   "license": "MIT",

@@ -6,7 +6,7 @@
 
 ![界面预览](docs/preview.png)
 
-![node](https://img.shields.io/badge/node-%E2%89%A5%2016-3c873a)
+![node](https://img.shields.io/badge/node-%E2%89%A5%2018-3c873a)
 ![dependencies](https://img.shields.io/badge/dependencies-0-blue)
 ![license](https://img.shields.io/badge/license-MIT-black)
 
@@ -16,7 +16,7 @@
 
 **文件**
 
-- 分片上传，单文件 3 路并发，中断后不产生半成品
+- 分片上传，单文件 3 路并发、失败退避重试，中断后不产生半成品
 - 在线预览：图片、文本、PDF、音视频直接内嵌，其余走下载
 - 拖拽上传、当前目录搜索（`/` 聚焦、`Esc` 清空）、新建文件夹、删除
 - 文件类型用图形图标区分，13 种类型各有自己的形状与颜色
@@ -79,6 +79,7 @@ https://disk.example.com/
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `DATA_DIR` | `./data` | 数据目录，文件、账号、分享都放这里 |
 | `SHARE_ORIGIN` | 空 | 强制指定分享域名，优先级高于 `name.ini` |
+| `TRUST_PROXY` | 空 | 设为 `1` 时信任反代传来的 `X-Forwarded-For` 第一段作为限流来源 IP；直连公网时不要开启 |
 | `CHUNK_SIZE` | `2MB` | 分片大小，前后端共用这个值 |
 | `MAX_CHUNK` | `8MB` | 单次请求体上限 |
 | `MAX_AVATAR` | `3MB` | 头像大小上限 |
@@ -130,6 +131,9 @@ howdisk/
 │  ├─ style.css         样式表
 │  ├─ app.js            前端交互
 │  └─ avatar-default.svg
+├─ test/
+│  ├─ lib.test.js       工具模块单元测试
+│  └─ api.test.js       HTTP 接口端到端测试
 ├─ name.ini.example
 └─ data/                运行时生成，不提交到仓库
 ```
@@ -138,7 +142,7 @@ howdisk/
 
 ```
   ╭──────────────────────────────────────────────────────╮
-  │ howdisk                                       v2.5.0 │
+  │ howdisk                                       v2.6.0 │
   │ Node.js 零依赖 / 分片上传 / 在线预览 / 外链分享      │
   ╰──────────────────────────────────────────────────────╯
 
@@ -186,15 +190,25 @@ howdisk/
 - 路径安全：逐段白名单校验加根目录前缀二次确认，杜绝目录穿越
 - 预览分级：只有图片、文本、PDF、音视频允许 inline，其余强制 `attachment` 加 `nosniff`
 - 会话：HMAC 签名令牌，HttpOnly 加 SameSite=Lax；写操作校验 Origin 与 Sec-Fetch-Site
-- 登录防爆破：同 IP 10 分钟 30 次上限；账号不存在也跑一次 scrypt，耗时一致
+- 登录防爆破：同 IP 10 分钟 30 次上限（注册同样限流），账号不存在也跑一次 scrypt，耗时一致
+- 页面安全：HTML 响应带 CSP 与 `X-Frame-Options: DENY`，图标用 SVG 精灵图避免重复内联
 
 **性能**
 
 - 全部 `fs/promises` 加流式处理，`scrypt` 异步化并限 4 并发
 - 分片直写目标偏移，不经过内存拼接
+- 每片写完才计入位图，缺少任意一片都不能合并（稀疏文件大小相等也不会误判）；合并按目录串行，避免并发重名互相覆盖
 - 文件列表 `readdir` 后并发 `stat`，目录优先排序
-- 静态资源首次读入内存并 gzip，带 ETag
+- 静态资源首次读入内存并 gzip，带 ETag，支持弱比较的 `If-None-Match` 协商缓存
 - 账号数据常驻内存 Map，鉴权 O(1)；写入 50ms 合并后原子落盘
+
+## 测试
+
+需要 Node.js 18 及以上。测试使用临时数据目录并随机端口启动服务，不会改动 `data/`：
+
+```bash
+npm test
+```
 
 ## 接口
 
@@ -229,6 +243,10 @@ howdisk/
 **反代后登录提示非法的请求来源**
 
 转发时保留 `Host` 头：`proxy_set_header Host $host;`，或补上 `proxy_set_header X-Forwarded-Host $host;`。
+
+**反代后所有请求都被算成同一个 IP，容易触发登录限流**
+
+设置环境变量 `TRUST_PROXY=1`，服务会采信反代写入的 `X-Forwarded-For` 第一段作为来源 IP。只有确认反代会覆盖这个头时才开启，直连公网时保持默认关闭，防止客户端伪造。
 
 **忘记密码**
 

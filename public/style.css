@@ -58,6 +58,9 @@ svg { display: block; }
 button { font: inherit; color: inherit; }
 input, select { font: inherit; color: inherit; }
 
+/* 图标精灵图：只提供 <symbol>，不参与布局 */
+.icon-sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+
 /* ------------------------------------------------------------ 布局 */
 
 .shell { max-width: 940px; margin: 0 auto; padding: 18px 16px 44px; }

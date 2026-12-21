@@ -31,6 +31,7 @@ let shares = null;
 const uploads = new Map();      // id -> meta（仅内存，重启即失效，前端会重新 init）
 const staticCache = new Map();  // 路径 -> { mtime, raw, gz }
 const loginHits = new Map();    // ip -> { count, resetAt }
+const nameLocks = new Map();    // 目录绝对路径 -> Promise 队尾，串行化同名文件的落盘
 
 const originResolver = new OriginResolver([cfg.NAME_FILE, cfg.HOSTNAME_FILE]);
 let boundPort = cfg.PORT;
@@ -53,7 +54,9 @@ async function boot() {
   await cleanupUploads();
   setInterval(cleanupUploads, 10 * 60 * 1000).unref();
   setInterval(pruneShares, 30 * 60 * 1000).unref();
+  setInterval(pruneLoginHits, 10 * 60 * 1000).unref();
   pruneShares();
+  pruneLoginHits();
 }
 
 async function cleanupUploads() {
@@ -86,6 +89,23 @@ function pruneShares() {
   const before = shares.data.shares.length;
   shares.data.shares = shares.data.shares.filter((s) => !s.expiresAt || s.expiresAt > now);
   if (shares.data.shares.length !== before) shares.save();
+}
+
+function pruneLoginHits() {
+  const now = Date.now();
+  for (const [key, hit] of loginHits) {
+    if (hit.resetAt <= now) loginHits.delete(key);
+  }
+}
+
+/** 同一个 key 的任务排队执行，前一个失败不影响后一个 */
+function withLock(key, fn) {
+  const prev = nameLocks.get(key) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(() => {}, () => {});
+  nameLocks.set(key, tail);
+  tail.then(() => { if (nameLocks.get(key) === tail) nameLocks.delete(key); });
+  return run;
 }
 
 /* ---------------------------------------------------------------- 工具 */
@@ -128,17 +148,18 @@ function currentUser(req) {
 
 function sameOrigin(req) {
   const origin = req.headers.origin;
-  if (!origin) return true; // 非浏览器请求（curl / 本地脚本）
   const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site === 'cross-site') return false; // 现代浏览器即使不带 Origin 也会带 Sec-Fetch-Site
+  if (!origin) return true; // 非浏览器请求（curl / 本地脚本）
   if (origin === 'null') {
     // 沙箱 iframe / 部分内嵌 WebView 会给出 null，此时用 Sec-Fetch-Site 兜底
     return site === 'same-origin' || site === 'same-site' || site === 'none' || site === '';
   }
   try {
-    const host = new URL(origin).host;
+    const host = new URL(origin).host.toLowerCase();
     const allowed = new Set([
-      req.headers.host,
-      String(req.headers['x-forwarded-host'] || '').split(',')[0].trim()
+      String(req.headers.host || '').toLowerCase(),
+      String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase()
     ]);
     return allowed.has(host);
   } catch {
@@ -159,34 +180,51 @@ async function ensureUserRoot(user) {
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let settled = false;
     const chunks = [];
-    req.on('data', (c) => {
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('aborted', onAborted);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.resume(); // 丢弃剩余请求体，让 413 响应能正常发回，而不是把连接直接掐断
+      reject(err);
+    };
+    const onData = (c) => {
+      if (settled) return;
       size += c.length;
       if (size > limit) {
         const err = new Error('请求体过大');
         err.status = 413;
-        req.destroy();
-        reject(err);
+        fail(err);
         return;
       }
       chunks.push(c);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+    const onError = (err) => fail(err);
+    const onAborted = () => fail(Object.assign(new Error('请求已中断'), { status: 400 }));
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
   });
 }
 
 async function readForm(req) {
   const buf = await readBody(req, cfg.MAX_FORM);
   const out = {};
-  const text = buf.toString('utf8');
-  for (const pair of text.split('&')) {
-    if (!pair) continue;
-    const i = pair.indexOf('=');
-    const k = decodeURIComponent((i < 0 ? pair : pair.slice(0, i)).replace(/\+/g, ' '));
-    const v = i < 0 ? '' : decodeURIComponent(pair.slice(i + 1).replace(/\+/g, ' '));
-    out[k] = v;
-  }
+  // URLSearchParams 遇到非法百分号编码不会抛异常，避免畸形表单把请求打成 500
+  for (const [k, v] of new URLSearchParams(buf.toString('utf8'))) out[k] = v;
   return out;
 }
 
@@ -205,17 +243,20 @@ async function readJSON(req) {
 function tooManyAttempts(ip) {
   const now = Date.now();
   const hit = loginHits.get(ip);
-  if (!hit || hit.resetAt < now) {
+  if (!hit || hit.resetAt <= now) {
     loginHits.set(ip, { count: 1, resetAt: now + LOGIN_WINDOW });
     return false;
   }
-  hit.count++;
+  if (hit.count <= LOGIN_MAX) hit.count++; // 已封禁的请求不再无限累加计数
   return hit.count > LOGIN_MAX;
 }
 
 function clientIp(req) {
-  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return fwd || req.socket.remoteAddress || 'unknown';
+  if (cfg.TRUST_PROXY) {
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (fwd) return fwd;
+  }
+  return req.socket.remoteAddress || 'unknown';
 }
 
 /* ---------------------------------------------------------------- 域名 */
@@ -240,6 +281,17 @@ const STATIC_TYPES = {
   '.webmanifest': 'application/manifest+json; charset=utf-8'
 };
 
+function acceptsGzip(req) {
+  for (const part of String(req.headers['accept-encoding'] || '').split(',')) {
+    const [rawName, ...params] = part.trim().toLowerCase().split(';');
+    const name = rawName.trim();
+    if (name !== 'gzip' && name !== '*') continue;
+    const q = params.map((p) => p.trim()).find((p) => p.startsWith('q='));
+    if (!q || Number(q.slice(2)) > 0) return true;
+  }
+  return false;
+}
+
 async function serveStatic(req, res, pathname) {
   const rel = pathname.replace(/^\/static\//, '');
   const target = F.resolveWithin(cfg.PUBLIC_DIR, rel);
@@ -254,8 +306,8 @@ async function serveStatic(req, res, pathname) {
   const type = STATIC_TYPES[path.extname(target.abs).toLowerCase()] || 'application/octet-stream';
   const etag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
 
-  if (req.headers['if-none-match'] === etag) {
-    res.writeHead(304, { ETag: etag });
+  if (F.etagMatches(req.headers['if-none-match'], etag)) {
+    res.writeHead(304, { ETag: etag, 'Cache-Control': 'public, max-age=600, must-revalidate', Vary: 'Accept-Encoding' });
     return res.end();
   }
 
@@ -266,7 +318,7 @@ async function serveStatic(req, res, pathname) {
     staticCache.set(target.abs, cached);
   }
 
-  const gz = /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
+  const gz = acceptsGzip(req);
   const body = gz ? cached.gz : cached.raw;
   res.writeHead(200, {
     'Content-Type': type,
@@ -274,7 +326,8 @@ async function serveStatic(req, res, pathname) {
     'Cache-Control': 'public, max-age=600, must-revalidate',
     ETag: etag,
     'Last-Modified': st.mtime.toUTCString(),
-    ...(gz ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {})
+    Vary: 'Accept-Encoding',
+    ...(gz ? { 'Content-Encoding': 'gzip' } : {})
   });
   if (req.method === 'HEAD') return res.end();
   res.end(body);
@@ -331,6 +384,9 @@ async function handleLogin(req, res, url) {
 
 async function handleRegister(req, res) {
   const body = await readForm(req);
+  if (tooManyAttempts('register:' + clientIp(req))) {
+    return F.sendHtml(res, 429, V.loginPage({ tip: { type: 'err', text: '操作过于频繁，请 10 分钟后再试' }, tab: 'reg' }));
+  }
   const name = (body.user || '').trim();
   const pwd = body.pwd || '';
   const result = await users.create(name, pwd);
@@ -381,7 +437,7 @@ async function handleApi(req, res, url, user) {
       const name = F.safeSeg(body.name || '');
       const size = Number(body.size);
       if (!name) return F.sendJson(res, 400, { ok: false, msg: '文件名不合法（不能包含 \\ / : * ? " < > | 等字符）' });
-      if (!Number.isFinite(size) || size < 0) return F.sendJson(res, 400, { ok: false, msg: '文件大小不合法' });
+      if (!Number.isSafeInteger(size) || size < 0) return F.sendJson(res, 400, { ok: false, msg: '文件大小不合法' });
       if (!cfg.ALLOW_EXT.includes(F.extOf(name))) return F.sendJson(res, 400, { ok: false, msg: '禁止上传该类型文件' });
 
       const dir = F.resolveWithin(root, body.path || '');
@@ -403,6 +459,7 @@ async function handleApi(req, res, url, user) {
       const part = path.join(tmpDir, id + '.part');
       await fsp.writeFile(part, '');
 
+      const chunkCount = Math.max(1, Math.ceil(size / cfg.CHUNK_SIZE));
       uploads.set(id, {
         id,
         uid: user.id,
@@ -410,7 +467,10 @@ async function handleApi(req, res, url, user) {
         dirAbs: dir.abs,
         name,
         size,
-        chunks: Math.max(1, Math.ceil(size / cfg.CHUNK_SIZE)),
+        chunks: chunkCount,
+        got: new Uint8Array(chunkCount), // 记录每一片是否已经完整写入
+        gotCount: 0,
+        completing: false,
         part,
         at: Date.now()
       });
@@ -458,6 +518,10 @@ async function handleApi(req, res, url, user) {
       if (received !== expected) {
         return F.sendJson(res, 400, { ok: false, msg: `分片不完整（${received}/${expected}）` });
       }
+      if (!meta.got[index]) {
+        meta.got[index] = 1;
+        meta.gotCount++;
+      }
       meta.at = Date.now();
       return F.sendJson(res, 200, { ok: true });
     }
@@ -466,21 +530,34 @@ async function handleApi(req, res, url, user) {
       const body = await readJSON(req);
       const meta = uploads.get(body.id);
       if (!meta || meta.uid !== user.id) return F.sendJson(res, 400, { ok: false, msg: '上传会话已失效，请重新上传' });
-
-      let st;
-      try { st = await fsp.stat(meta.part); } catch { return F.sendJson(res, 400, { ok: false, msg: '分片文件丢失，请重新上传' }); }
-      if (st.size !== meta.size) {
-        return F.sendJson(res, 400, { ok: false, msg: `文件不完整（${st.size}/${meta.size} 字节），请重试`, received: st.size });
+      if (meta.completing) return F.sendJson(res, 400, { ok: false, msg: '文件正在合并，请稍候' });
+      if (meta.gotCount !== meta.chunks) {
+        const missing = meta.chunks - meta.gotCount;
+        return F.sendJson(res, 400, { ok: false, msg: `还有 ${missing} 个分片未上传完成，请重试`, missing });
       }
-
-      const finalName = await F.uniqueName(meta.dirAbs, meta.name);
+      meta.completing = true;
       try {
-        await fsp.rename(meta.part, path.join(meta.dirAbs, finalName));
-      } catch (err) {
-        return F.sendJson(res, 500, { ok: false, msg: '保存失败：' + err.message });
+        let st;
+        try { st = await fsp.stat(meta.part); } catch { return F.sendJson(res, 400, { ok: false, msg: '分片文件丢失，请重新上传' }); }
+        if (st.size !== meta.size) {
+          return F.sendJson(res, 400, { ok: false, msg: `文件不完整（${st.size}/${meta.size} 字节），请重试`, received: st.size });
+        }
+
+        let finalName;
+        try {
+          finalName = await withLock(meta.dirAbs, async () => {
+            const candidate = await F.uniqueName(meta.dirAbs, meta.name);
+            await fsp.rename(meta.part, path.join(meta.dirAbs, candidate));
+            return candidate;
+          });
+        } catch (err) {
+          return F.sendJson(res, 500, { ok: false, msg: '保存失败：' + err.message });
+        }
+        uploads.delete(meta.id);
+        return F.sendJson(res, 200, { ok: true, name: finalName, path: meta.rel });
+      } finally {
+        meta.completing = false;
       }
-      uploads.delete(meta.id);
-      return F.sendJson(res, 200, { ok: true, name: finalName, path: meta.rel });
     }
 
     case 'share': {
@@ -571,7 +648,9 @@ async function handleAvatar(req, res, url) {
       'X-Content-Type-Options': 'nosniff'
     });
     if (req.method === 'HEAD') return res.end();
-    fs.createReadStream(abs).pipe(res);
+    const stream = fs.createReadStream(abs);
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
   } catch {
     notFound(res);
   }
@@ -605,7 +684,13 @@ async function handleSharePage(req, res, url) {
 
   const root = userRoot(owner);
   const shareRoot = F.resolveWithin(root, record.rel);
-  if (!shareRoot) return F.sendHtml(res, 404, V.sharePage({ notFound: true, origin }));
+  if (!shareRoot || !shareRoot.rel) return F.sendHtml(res, 404, V.sharePage({ notFound: true, origin }));
+
+  const rootStat = await fsp.stat(shareRoot.abs).catch(() => null);
+  // 分享创建后目录被删除、或类型被替换，都要给出明确的不可用页面，而不是 404/重定向循环
+  if (!rootStat || rootStat.isDirectory() !== !!record.isDir) {
+    return F.sendHtml(res, 404, V.sharePage({ notFound: true, origin }));
+  }
 
   const sub = url.searchParams.get('p') || '';
   if (mode) {
@@ -616,14 +701,12 @@ async function handleSharePage(req, res, url) {
       if (!st || !st.isFile()) return F.sendJson(res, 404, { ok: false, msg: '文件不存在' });
       return F.sendFile(req, res, target.abs, path.basename(target.abs), { inline: mode === 'raw' });
     }
-    const st = await fsp.stat(shareRoot.abs).catch(() => null);
-    if (!st || !st.isFile()) return F.sendJson(res, 404, { ok: false, msg: '文件不存在' });
     return F.sendFile(req, res, shareRoot.abs, record.name, { inline: mode === 'raw' });
   }
 
   if (!record.isDir) {
     return F.sendHtml(res, 200, V.sharePage({
-      share: { ...record, size: (await fsp.stat(shareRoot.abs).catch(() => ({ size: record.size }))).size },
+      share: { ...record, size: rootStat.size },
       entries: [],
       rel: '',
       origin
@@ -665,7 +748,13 @@ async function handleFileApi(req, res, url, user, inline) {
 /* ---------------------------------------------------------------- 入口 */
 
 async function route(req, res) {
-  const url = new URL(req.url, 'http://localhost');
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Bad Request');
+  }
   const pathname = decodeURIComponentSafe(url.pathname);
   const user = currentUser(req);
 
@@ -740,6 +829,7 @@ let stopping = false;
 
 const server = http.createServer((req, res) => {
   const t0 = process.hrtime.bigint();
+  res.on('error', () => {}); // 客户端中途断开时不再抛出未处理的流错误
   res.on('finish', () => {
     const ms = Number(process.hrtime.bigint() - t0) / 1e6;
     const len = res.getHeader('Content-Length');
@@ -753,6 +843,7 @@ const server = http.createServer((req, res) => {
   });
 
   route(req, res).catch((err) => {
+    if (res.writableEnded || res.destroyed) return; // 客户端已断开，没必要再写响应
     log.error(`${req.method} ${req.url} 处理失败`, err);
     if (res.headersSent) return res.destroy();
     const status = err.status || 500;
@@ -830,6 +921,7 @@ async function shutdown() {
   const timer = setTimeout(() => process.exit(0), 4000);
   timer.unref();
   server.close();
+  if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
   try {
     await Promise.all([users && users.store.flush(), shares && shares.flush()]);
   } catch { /* ignore */ }

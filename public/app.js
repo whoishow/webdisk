@@ -26,12 +26,13 @@
     return n + ' B';
   }
 
-  function postJSON(url, data) {
+  function postJSON(url, data, signal) {
     return fetch(url, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data || {})
+      body: JSON.stringify(data || {}),
+      signal: signal
     }).then(function (res) {
       if (res.status === 401) {
         location.href = '/login';
@@ -46,10 +47,9 @@
 
   function copyText(text) {
     if (navigator.clipboard && window.isSecureContext) {
-      return navigator.clipboard.writeText(text).catch(function () { fallbackCopy(text); });
+      return navigator.clipboard.writeText(text).then(function () { return true; }, function () { return fallbackCopy(text); });
     }
-    fallbackCopy(text);
-    return Promise.resolve();
+    return Promise.resolve(fallbackCopy(text));
   }
 
   function fallbackCopy(text) {
@@ -60,15 +60,23 @@
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand('copy'); } catch (e) { /* ignore */ }
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
     document.body.removeChild(ta);
+    return ok;
+  }
+
+  function toastCopied(ok) {
+    toast(ok ? '链接已复制' : '复制失败，请手动复制');
   }
 
   /* --------------------------------------------------------- 分享 */
 
   var shareTarget = null;
+  var shareOpener = null;
 
   function openShareModal(path, name) {
+    shareOpener = document.activeElement;
     shareTarget = path;
     $('shareName').textContent = name;
     $('shareResult').hidden = true;
@@ -78,11 +86,14 @@
     btn.disabled = false;
     btn.textContent = '生成链接';
     $('shareModal').hidden = false;
+    btn.focus();
   }
 
   function closeShareModal() {
     $('shareModal').hidden = true;
     shareTarget = null;
+    if (shareOpener && typeof shareOpener.focus === 'function') shareOpener.focus();
+    shareOpener = null;
   }
 
   function bindShare() {
@@ -110,7 +121,7 @@
           btn.textContent = '已生成';
           input.focus();
           input.select();
-          copyText(j.url).then(function () { toast('链接已复制'); });
+          copyText(j.url).then(toastCopied);
         })
         .catch(function (err) {
           btn.disabled = false;
@@ -120,7 +131,7 @@
     });
 
     $('shareCopy').addEventListener('click', function () {
-      copyText($('shareUrl').value).then(function () { toast('链接已复制'); });
+      copyText($('shareUrl').value).then(toastCopied);
     });
   }
 
@@ -157,19 +168,24 @@
     if (act === 'copy') {
       var url = btn.dataset.url;
       if (url && url.charAt(0) === '/') url = new URL(url, location.origin).href;
-      copyText(url).then(function () { toast('链接已复制'); });
+      copyText(url).then(toastCopied);
       return;
     }
 
     if (act === 'revoke') {
+      if (btn.dataset.busy) return;
       if (!confirm('取消后该链接立即失效，确定吗？')) return;
+      btn.dataset.busy = '1';
       postJSON('/api/share/revoke', { token: btn.dataset.token })
         .then(function (j) {
           if (!j.ok) throw new Error(j.msg || '取消失败');
           toast('已取消分享');
           setTimeout(function () { location.reload(); }, 200);
         })
-        .catch(function (err) { toast(err.message || '取消失败'); });
+        .catch(function (err) {
+          delete btn.dataset.busy;
+          toast(err.message || '取消失败');
+        });
     }
   });
 
@@ -185,6 +201,7 @@
       var file = input.files && input.files[0];
       input.value = '';
       if (!file) return;
+      if (label.classList.contains('busy')) return;
       if (!/^image\//.test(file.type)) { toast('请选择图片文件'); return; }
       if (file.size > 12 * 1024 * 1024) { toast('图片太大了，请选择 12MB 以内的图片'); return; }
       label.classList.add('busy');
@@ -195,7 +212,9 @@
           headers: { 'Content-Type': 'application/octet-stream' },
           body: blob
         });
-      }).then(function (res) { return res.json(); })
+      }).then(function (res) {
+        return res.json().catch(function () { throw new Error('头像上传失败（' + res.status + '）'); });
+      })
         .then(function (j) {
           if (!j.ok) throw new Error(j.msg || '上传失败');
           img.src = j.url + '?t=' + Date.now();
@@ -248,21 +267,28 @@
     var btn = $('upBtn');
     var drop = $('dropZone');
     var tip = $('tip');
+    var selected = [];
+
+    function showSelection(files) {
+      var total = files.reduce(function (s, f) { return s + f.size; }, 0);
+      tip.hidden = false;
+      tip.textContent = '已选择 ' + files.length + ' 个文件，共 ' + fmtBytes(total) + '，点「开始上传」';
+      $('prog').classList.remove('show');
+      $('progBar').style.width = '0%';
+    }
 
     btn.addEventListener('click', function () {
       if (uploading) return;
-      var files = Array.prototype.slice.call(input.files || []);
-      if (!files.length) { toast('请先选择文件'); return; }
-      startUpload(files);
+      if (!selected.length) { toast('请先选择文件'); return; }
+      startUpload(selected.slice());
     });
 
     input.addEventListener('change', function () {
-      var n = (input.files || []).length;
-      if (!n) return;
-      var total = Array.prototype.reduce.call(input.files, function (s, f) { return s + f.size; }, 0);
-      tip.hidden = false;
-      tip.textContent = '已选择 ' + n + ' 个文件，共 ' + fmtBytes(total) + '，点「开始上传」';
-      $('prog').classList.remove('show');
+      if (uploading) { input.value = ''; return; }
+      selected = Array.prototype.slice.call(input.files || []);
+      input.value = ''; // 清空后再次选择同一个文件也能触发 change
+      if (!selected.length) return;
+      showSelection(selected);
     });
 
     ['dragenter', 'dragover'].forEach(function (ev) {
@@ -281,12 +307,22 @@
     drop.addEventListener('drop', function (e) {
       if (uploading) return;
       var files = Array.prototype.slice.call(e.dataTransfer.files || []);
-      if (files.length) startUpload(files);
+      if (!files.length) return;
+      selected = files;
+      showSelection(files);
+      startUpload(files.slice());
+    });
+
+    window.addEventListener('beforeunload', function (e) {
+      if (!uploading) return;
+      e.preventDefault();
+      e.returnValue = '';
     });
   }
 
   function startUpload(files) {
     uploading = true;
+    var controller = new AbortController();
     var btn = $('upBtn');
     var tip = $('tip');
     var prog = $('prog');
@@ -313,6 +349,7 @@
     }
 
     function bump(bytes) {
+      if (controller.signal.aborted) return;
       sentBytes += bytes;
       var now = Date.now();
       if (now - lastPaint > 140) { lastPaint = now; paint(); }
@@ -320,25 +357,28 @@
 
     (async function () {
       for (var k = 0; k < files.length; k++) {
+        if (controller.signal.aborted) throw new Error('上传已取消');
         var f = files[k];
         currentName = f.name;
         currentIndex = k + 1;
         paint();
-        await uploadOne(f, function (done) { bump(done); });
+        await uploadOne(f, function (done) { bump(done); }, controller.signal);
       }
       tip.textContent = '上传完成，正在刷新…';
       bar.style.width = '100%';
       setTimeout(function () { location.reload(); }, 450);
     })().catch(function (err) {
+      controller.abort(); // 停掉仍在执行的其它分片请求
       uploading = false;
       btn.disabled = false;
       prog.classList.remove('show');
+      bar.style.width = '0%';
       tip.textContent = '上传失败：' + (err.message || err);
     });
   }
 
-  async function uploadOne(file, onBytes) {
-    var init = await postJSON('/api/upload/init', { path: CUR_PATH, name: file.name, size: file.size });
+  async function uploadOne(file, onBytes, signal) {
+    var init = await postJSON('/api/upload/init', { path: CUR_PATH, name: file.name, size: file.size }, signal);
     if (!init.ok) throw new Error(init.msg || '初始化上传失败');
 
     var chunk = init.chunkSize || CHUNK;
@@ -347,12 +387,13 @@
 
     async function worker() {
       for (;;) {
+        if (signal && signal.aborted) return;
         var i = next++;
         if (i >= total) return;
         var start = i * chunk;
         var end = Math.min(start + chunk, file.size);
         var blob = file.slice(start, end);
-        await sendChunk(init.id, i, blob);
+        await sendChunk(init.id, i, blob, signal);
         onBytes(blob.size || 1);
       }
     }
@@ -361,16 +402,28 @@
     for (var w = 0; w < Math.min(PARALLEL, total); w++) workers.push(worker());
     await Promise.all(workers);
 
-    var done = await postJSON('/api/upload/complete', { id: init.id });
+    var done = await postJSON('/api/upload/complete', { id: init.id }, signal);
     if (!done.ok) throw new Error(done.msg || '合并分片失败');
   }
 
-  async function sendChunk(id, index, blob) {
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function backoff(attempt) {
+    return sleep(300 * Math.pow(2, attempt) + Math.random() * 200);
+  }
+
+  async function sendChunk(id, index, blob, signal) {
     var url = '/api/upload/chunk?id=' + encodeURIComponent(id) + '&index=' + index;
     var lastErr = null;
     for (var attempt = 0; attempt < 3; attempt++) {
+      if (signal && signal.aborted) throw new Error('上传已取消');
       var ctrl = new AbortController();
       var timer = setTimeout(function () { ctrl.abort(); }, 30000);
+      var onAbort = function () { ctrl.abort(); };
+      if (signal) signal.addEventListener('abort', onAbort);
+      var text = null;
       try {
         var res = await fetch(url, {
           method: 'POST',
@@ -379,19 +432,29 @@
           body: blob,
           signal: ctrl.signal
         });
-        clearTimeout(timer);
-        var text = await res.text();
-        var j;
-        try { j = JSON.parse(text); }
-        catch (e) { throw new Error('服务器返回异常：' + text.slice(0, 120)); }
-        if (j.ok) return;
-        if (j.fatal) throw new Error(j.msg || '分片被拒绝');
-        lastErr = new Error(j.msg || '分片上传失败');
+        text = await res.text();
       } catch (err) {
+        lastErr = err; // 网络错误或 30 秒超时，下面统一退避重试
+      } finally {
         clearTimeout(timer);
-        lastErr = err;
+        if (signal) signal.removeEventListener('abort', onAbort);
       }
-      await new Promise(function (r) { setTimeout(r, 400 * (attempt + 1)); });
+      if (signal && signal.aborted) throw new Error('上传已取消');
+      if (text === null) {
+        if (attempt < 2) await backoff(attempt);
+        continue;
+      }
+      var j;
+      try { j = JSON.parse(text); }
+      catch (e) {
+        lastErr = new Error('服务器返回异常：' + text.slice(0, 120));
+        if (attempt < 2) await backoff(attempt);
+        continue;
+      }
+      if (j.ok) return;
+      lastErr = new Error(j.msg || '分片上传失败');
+      if (j.fatal || j.login) throw lastErr; // 会话失效、序号错误等重试也没用，立即停止
+      if (attempt < 2) await backoff(attempt);
     }
     throw lastErr || new Error('分片上传失败');
   }
@@ -418,9 +481,15 @@
       if (empty) empty.hidden = shown > 0;
     }
 
-    input.addEventListener('input', apply);
+    var frame = 0;
+    function schedule() {
+      if (frame) return;
+      frame = requestAnimationFrame(function () { frame = 0; apply(); });
+    }
+
+    input.addEventListener('input', schedule);
     input.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') { input.value = ''; apply(); input.blur(); }
+      if (e.key === 'Escape') { input.value = ''; schedule(); input.blur(); }
     });
   }
 
@@ -442,7 +511,7 @@
         if (s) { e.preventDefault(); s.focus(); s.select(); }
       }
       if (e.key === 'Enter' && !modal.hidden && e.target === $('shareUrl')) {
-        copyText($('shareUrl').value).then(function () { toast('链接已复制'); });
+        copyText($('shareUrl').value).then(toastCopied);
       }
     });
   }
