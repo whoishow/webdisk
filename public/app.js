@@ -260,6 +260,7 @@
   /* --------------------------------------------------------- 分片上传 */
 
   var uploading = false;
+  var selectedFiles = [];
 
   function bindUpload() {
     var input = $('fileInp');
@@ -267,7 +268,6 @@
     var btn = $('upBtn');
     var drop = $('dropZone');
     var tip = $('tip');
-    var selected = [];
 
     function showSelection(files) {
       var total = files.reduce(function (s, f) { return s + f.size; }, 0);
@@ -279,16 +279,16 @@
 
     btn.addEventListener('click', function () {
       if (uploading) return;
-      if (!selected.length) { toast('请先选择文件'); return; }
-      startUpload(selected.slice());
+      if (!selectedFiles.length) { toast('请先选择文件'); return; }
+      startUpload(selectedFiles.slice());
     });
 
     input.addEventListener('change', function () {
       if (uploading) { input.value = ''; return; }
-      selected = Array.prototype.slice.call(input.files || []);
+      selectedFiles = Array.prototype.slice.call(input.files || []);
       input.value = ''; // 清空后再次选择同一个文件也能触发 change
-      if (!selected.length) return;
-      showSelection(selected);
+      if (!selectedFiles.length) return;
+      showSelection(selectedFiles);
     });
 
     ['dragenter', 'dragover'].forEach(function (ev) {
@@ -308,7 +308,7 @@
       if (uploading) return;
       var files = Array.prototype.slice.call(e.dataTransfer.files || []);
       if (!files.length) return;
-      selected = files;
+      selectedFiles = files;
       showSelection(files);
       startUpload(files.slice());
     });
@@ -338,6 +338,7 @@
     var lastPaint = 0;
     var currentName = '';
     var currentIndex = 0;
+    var uploaded = 0;
 
     function paint() {
       var pct = Math.min(100, Math.round(sentBytes / totalBytes * 100));
@@ -363,10 +364,25 @@
         currentIndex = k + 1;
         paint();
         await uploadOne(f, function (done) { bump(done); }, controller.signal);
+        uploaded++;
+        selectedFiles = selectedFiles.filter(function (item) { return item !== f; });
       }
-      tip.textContent = '上传完成，正在刷新…';
+      tip.textContent = '上传完成，正在更新列表…';
       bar.style.width = '100%';
-      setTimeout(function () { location.reload(); }, 450);
+      var listOk = true;
+      try {
+        await refreshFileList();
+      } catch (err) {
+        listOk = false;
+      }
+      uploading = false;
+      btn.disabled = false;
+      prog.classList.remove('show');
+      bar.style.width = '0%';
+      tip.textContent = listOk
+        ? '上传完成，共 ' + uploaded + ' 个文件'
+        : '上传完成，但列表更新失败，请刷新页面查看';
+      toast(listOk ? '上传完成' : '上传完成，列表更新失败');
     })().catch(function (err) {
       controller.abort(); // 停掉仍在执行的其它分片请求
       uploading = false;
@@ -374,6 +390,7 @@
       prog.classList.remove('show');
       bar.style.width = '0%';
       tip.textContent = '上传失败：' + (err.message || err);
+      if (uploaded > 0) refreshFileList().catch(function () { /* 列表稍后手动刷新即可 */ });
     });
   }
 
@@ -459,26 +476,59 @@
     throw lastErr || new Error('分片上传失败');
   }
 
+  /* --------------------------------------------------------- 不刷新页面更新列表 */
+
+  var rerunSearch = null;
+
+  function applyListHtml(html) {
+    var doc = new DOMParser().parseFromString(html, 'text/html');
+    var freshList = doc.getElementById('fileList');
+    var list = $('fileList');
+    if (!freshList || !list) throw new Error('列表结构异常');
+    var freshBox = freshList.closest('.list');
+    var box = list.closest('.list');
+    if (!freshBox || !box) throw new Error('列表结构异常');
+
+    box.innerHTML = freshBox.innerHTML;
+    var freshCount = doc.querySelector('.panel-head .count');
+    var count = document.querySelector('.panel-head .count');
+    if (freshCount && count) count.textContent = freshCount.textContent;
+    if (rerunSearch) rerunSearch();
+  }
+
+  function refreshFileList() {
+    return fetch(location.href, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { 'Accept': 'text/html' }
+    }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.text();
+    }).then(applyListHtml);
+  }
+
   /* --------------------------------------------------------- 当前目录搜索 */
 
   function bindSearch() {
     var input = $('searchInp');
     var list = $('fileList');
     if (!input || !list) return;
-    var empty = $('emptyTip');
-    var none = $('searchEmpty');
-    var rows = Array.prototype.slice.call(list.querySelectorAll('.row'));
 
     function apply() {
       var q = input.value.trim().toLowerCase();
+      var currentList = $('fileList');
+      if (!currentList) return;
+      var rows = currentList.querySelectorAll('.row');
       var shown = 0;
-      rows.forEach(function (row) {
+      Array.prototype.forEach.call(rows, function (row) {
         var hit = !q || (row.dataset.name || '').indexOf(q) !== -1;
         row.hidden = !hit;
         if (hit) shown++;
       });
-      if (none) none.hidden = !(q && !shown && rows.length > 0);
-      if (empty) empty.hidden = shown > 0;
+      var empty = $('emptyTip');
+      var none = $('searchEmpty');
+      if (none) none.hidden = !(q && shown === 0 && rows.length > 0);
+      if (empty) empty.hidden = rows.length > 0;
     }
 
     var frame = 0;
@@ -491,6 +541,9 @@
     input.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') { input.value = ''; schedule(); input.blur(); }
     });
+
+    rerunSearch = apply;
+    apply();
   }
 
   /* --------------------------------------------------------- 启动 */
